@@ -51,6 +51,9 @@ pub enum SessionState {
         last_activity: Instant,
         client_ip: IpAddr,
         user_info: Option<UserInfo>,
+
+        /// titleid, timestamp at start
+        current_game: Option<(String, i64)>,
     },
 }
 

@@ -222,6 +222,7 @@ impl SessionManager {
                 last_activity,
                 client_ip: meta.client_ip,
                 user_info: meta.user_info,
+                current_game: None,
             },
         );
     }

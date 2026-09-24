@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use activity_generator::info::GameInfo;
-use discord_social_rpc::{Activity, ActivityStatus, DiscordRpcClient};
+use discord_social_rpc::{Activity, ActivityStatus, DiscordRpcClient, Timestamps};
 use uuid::Uuid;
 
 use super::{SessionError, SessionManager, SessionState};
@@ -178,7 +178,7 @@ impl SessionManager {
         }
         let user_info = self.fetch_user_info(auth).await;
 
-        let activity = if let Some(game_info) = &game_info {
+        let mut activity = if let Some(game_info) = &game_info {
             state
                 .activity_generator
                 .build_activity(&user_info.unwrap_or_default(), game_info, &extra_info)
@@ -186,6 +186,20 @@ impl SessionManager {
         } else {
             Activity::default()
         };
+
+        if activity.timestamps().start() == 0 {
+            let title_id = game_info.as_ref().map(|g| g.title_id.as_str());
+            let start_ms = match self.same_game_start_ms(auth, title_id).await {
+                // Same game: keep the start of the previous update.
+                Some(start_ms) => Some(start_ms),
+                // New game (or no game): (re)start / clear the clock.
+                None => self.record_game_start(auth, title_id).await,
+            };
+            if let Some(start_ms) = start_ms {
+                activity = activity.set_timestamps(Timestamps::new().set_start(start_ms));
+            }
+        }
+
         self.spawn_set_activity(client, activity).await
     }
 
@@ -210,6 +224,36 @@ impl SessionManager {
             Some(SessionState::Active { user_info, .. }) => user_info.clone(),
             _ => None,
         }
+    }
+
+    /// Unix ms start recorded for `title_id`, only if it is still the game
+    /// displayed for this session (same game → the elapsed time keeps running).
+    async fn same_game_start_ms(&self, auth: &Auth, title_id: Option<&str>) -> Option<i64> {
+        let sessions = self.sessions.lock().await;
+        match sessions.get(&auth.uuid) {
+            Some(SessionState::Active { current_game, .. }) => current_game
+                .as_ref()
+                .filter(|(title, _)| Some(title.as_str()) == title_id)
+                .map(|(_, start)| *start),
+            _ => None,
+        }
+    }
+
+    /// Record `title_id` as the game displayed for this session, its clock
+    /// starting now. Returns that start, or `None` when no game is displayed
+    /// (the clock is then cleared).
+    async fn record_game_start(&self, auth: &Auth, title_id: Option<&str>) -> Option<i64> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let _ = self
+            .with_active_session(auth, |session| {
+                let SessionState::Active { current_game, .. } = session else {
+                    return Err(SessionError::SessionNotFound);
+                };
+                *current_game = title_id.map(|tid| (tid.to_string(), now_ms));
+                Ok(())
+            })
+            .await;
+        title_id.is_some().then_some(now_ms)
     }
 
     async fn spawn_set_activity(
