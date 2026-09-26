@@ -17,6 +17,7 @@
 use uuid::Uuid;
 
 use crate::response::{error_response, AppError};
+use crate::session::LogoutSleep;
 
 /// Max length of a UUID string (36 chars).
 pub const UUID_MAX_LEN: usize = 36;
@@ -203,6 +204,22 @@ pub fn validate_code(code: &str) -> Result<&str, AppError> {
 pub fn validate_state(state: &str) -> Result<&str, AppError> {
     check_hex_exact(state, STATE_LEN, "state")?;
     Ok(state)
+}
+
+/// Validate the optional logout `sleep` flag.
+///
+/// Absent or empty means a regular logout, `0` an explicit regular logout and
+/// `1` a sleep logout. Anything else is rejected.
+pub fn validate_sleep_flag(sleep: Option<&str>) -> Result<LogoutSleep, AppError> {
+    match sleep.map(str::trim) {
+        None | Some("") => Ok(LogoutSleep::Omitted),
+        Some("0") => Ok(LogoutSleep::Disabled),
+        Some("1") => Ok(LogoutSleep::Enabled),
+        Some(_) => Err(field_error(
+            "sleep",
+            "sleep must be \"1\" or \"0\" when present",
+        )),
+    }
 }
 
 /// Validate a Cloudflare Turnstile token (non-empty, max 2048 chars).

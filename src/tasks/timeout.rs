@@ -21,11 +21,12 @@ use log::info;
 
 use crate::session::SessionManager;
 
-/// Periodic cleanup of all three stores:
+/// Periodic cleanup of all four stores:
 ///
 /// * `sessions` — inactive active sessions (idle timeout).
 /// * `pending_logins` — expired login challenges (>30 s).
 /// * `pending_consents` — expired consent sessions (>5 min).
+/// * `sleeping_games` — game snapshots past their retention delay.
 pub async fn run(session_manager: Arc<SessionManager>, timeout_secs: u64) {
     info!("evt=timeout_task_started timeout={timeout_secs}s");
 
@@ -52,6 +53,13 @@ pub async fn run(session_manager: Arc<SessionManager>, timeout_secs: u64) {
         for temp_token in expired_consents {
             session_manager.remove_pending_consent(&temp_token).await;
             info!("evt=pending_consent_timeout temp_token={temp_token}");
+        }
+
+        // Clean up sleeping-game snapshots past their retention delay.
+        let expired_sleeping = session_manager.get_expired_sleeping_games().await;
+        for uuid in expired_sleeping {
+            session_manager.remove_sleeping_game(&uuid).await;
+            info!("evt=sleeping_game_timeout uuid={uuid}");
         }
     }
 }

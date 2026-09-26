@@ -19,16 +19,19 @@ mod cleanup;
 mod consent;
 mod error;
 mod read;
+mod sleep;
 mod state;
 mod verify;
 
 pub use error::{session_error_into_response, SessionError};
+pub use sleep::LogoutSleep;
 pub use state::SessionState;
 pub use verify::ActivateSessionParams;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use sleep::SleepingGame;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -39,11 +42,14 @@ pub type EncNonce = String;
 
 /// Manages all active and pending sessions, with IP-based rate limiting.
 ///
-/// Three independent stores:
+/// Four independent stores:
 ///
 /// * `sessions` — active sessions only (one per UUID).
 /// * `pending_logins` — login challenges keyed by `(Uuid, EncNonce)`.
 /// * `pending_consents` — RGPD consent sessions, keyed by `temp_token`.
+/// * `sleeping_games` — game snapshots kept after a "sleep" logout, keyed by
+///   UUID, so the activity clock can resume on reconnection with the play time
+///   accumulated before the sleep.
 pub struct SessionManager {
     /// Active sessions, exactly one per UUID. Contains only `SessionState::Active`.
     sessions: Mutex<HashMap<Uuid, SessionState>>,
@@ -54,6 +60,8 @@ pub struct SessionManager {
     pending_logins: Mutex<HashMap<(Uuid, EncNonce), SessionState>>,
     /// Pending consent sessions indexed by `temp_token`.
     pending_consents: Mutex<HashMap<Uuid, SessionState>>,
+    /// Game snapshots kept after a "sleep" logout for a limited time.
+    sleeping_games: Mutex<HashMap<Uuid, SleepingGame>>,
 }
 
 impl SessionManager {
@@ -63,6 +71,7 @@ impl SessionManager {
             ip_counts: Mutex::new(HashMap::new()),
             pending_logins: Mutex::new(HashMap::new()),
             pending_consents: Mutex::new(HashMap::new()),
+            sleeping_games: Mutex::new(HashMap::new()),
         }
     }
 

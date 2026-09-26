@@ -37,6 +37,9 @@ pub struct Config {
     pub activity_cooldown_secs: u64,
     /// Seconds of inactivity after which a 3DS session is removed.
     pub session_timeout_secs: u64,
+    /// Seconds a game (title id + play-time start) is kept in memory after a
+    /// "sleep" logout, so the activity can resume on reconnection. Default: 1 h.
+    pub sleep_retention_secs: u64,
     /// Maximum number of concurrent sessions per IP address.
     pub max_clients_per_ip: usize,
     /// Server listen address.
@@ -68,7 +71,7 @@ impl Config {
         let master_key = crypto::parse_master_key(&master_key_hex)
             .expect("MASTER_KEY must be a valid 64-char hex string");
         let assets_base_url = env::var("ASSETS_BASE_URL")
-            .expect("ASSETS_BASE_URL must be set in .env");
+        .expect("ASSETS_BASE_URL must be set in .env");
         let internal_assets_base_url = env::var("INTERNAL_ASSETS_BASE_URL")
             .ok()
             .filter(|s| !s.is_empty())
@@ -90,6 +93,10 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(60),
+            sleep_retention_secs: env::var("SLEEP_RETENTION_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3600),
             max_clients_per_ip: env::var("MAX_CLIENTS_PER_IP")
                 .ok()
                 .and_then(|s| s.parse().ok())

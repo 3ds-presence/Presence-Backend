@@ -24,6 +24,7 @@ use crate::auth::Auth;
 use crate::db;
 use crate::response::{error_response, success_response};
 use crate::routes::common::authenticate_aes_key;
+use crate::session::LogoutSleep;
 use crate::validation;
 use crate::AppState;
 
@@ -54,7 +55,12 @@ pub async fn handler(
     let auth = Auth::from_uuid(uuid, supplied_key_hex);
     let _ = state
         .session_manager
-        .stop_activity(&auth, state.config.activity_cooldown_secs)
+        .stop_activity(
+            &auth,
+            state.config.activity_cooldown_secs,
+            LogoutSleep::Omitted,
+            0,
+        )
         .await;
 
     db::delete_user(&state.db, &uuid).await.map_err(|e| {

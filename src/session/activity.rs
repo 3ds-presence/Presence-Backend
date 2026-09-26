@@ -14,7 +14,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,7 +22,7 @@ use activity_generator::info::GameInfo;
 use discord_social_rpc::{Activity, ActivityStatus, DiscordRpcClient, Timestamps};
 use uuid::Uuid;
 
-use super::{SessionError, SessionManager, SessionState};
+use super::{LogoutSleep, SessionError, SessionManager, SessionState};
 use crate::auth::Auth;
 use crate::crypto::{self, url_encode_3ds};
 use crate::AppState;
@@ -54,14 +53,14 @@ impl SessionManager {
         auth: &Auth,
         fields: &[&str],
         cooldown_secs: u64,
-    ) -> Result<(Arc<DiscordRpcClient>, IpAddr, u64), SessionError> {
+    ) -> Result<(Arc<DiscordRpcClient>, Option<(String, i64)>), SessionError> {
         self.with_active_session(auth, |session| {
             let SessionState::Active {
                 client,
                 aes_key,
                 last_counter,
                 last_activity,
-                client_ip,
+                current_game,
                 ..
             } = session
             else {
@@ -71,7 +70,7 @@ impl SessionManager {
             let good_counter = last_counter.load(Ordering::SeqCst) + 1;
             crypto::verify_activity_auth(auth.hex(), good_counter, fields, aes_key)
                 .map_err(|e| SessionError::AuthFailed(e.to_string()))?;
-            Ok((client.clone(), *client_ip, good_counter))
+            Ok((client.clone(), current_game.clone()))
         })
         .await
     }
@@ -189,13 +188,7 @@ impl SessionManager {
 
         if activity.timestamps().start() == 0 {
             let title_id = game_info.as_ref().map(|g| g.title_id.as_str());
-            let start_ms = match self.same_game_start_ms(auth, title_id).await {
-                // Same game: keep the start of the previous update.
-                Some(start_ms) => Some(start_ms),
-                // New game (or no game): (re)start / clear the clock.
-                None => self.record_game_start(auth, title_id).await,
-            };
-            if let Some(start_ms) = start_ms {
+            if let Some(start_ms) = self.resolve_game_start_ms(auth, title_id).await {
                 activity = activity.set_timestamps(Timestamps::new().set_start(start_ms));
             }
         }
@@ -239,21 +232,45 @@ impl SessionManager {
         }
     }
 
+    /// Resolve the clock start to display for `title_id`.
+    async fn resolve_game_start_ms(&self, auth: &Auth, title_id: Option<&str>) -> Option<i64> {
+        if let Some(start_ms) = self.same_game_start_ms(auth, title_id).await {
+            return Some(start_ms);
+        }
+        if let Some(play_ms) = self.take_sleeping_play_ms(&auth.uuid, title_id).await {
+            let start_ms = chrono::Utc::now().timestamp_millis() - play_ms;
+            self.record_game_start_at(auth, title_id, start_ms).await;
+            log::info!(
+                "session {}: activity resumed after sleep titleid={} play_ms={play_ms} start_ms={start_ms}",
+                auth.uuid,
+                title_id.unwrap_or_default()
+            );
+            return Some(start_ms);
+        }
+        self.record_game_start(auth, title_id).await
+    }
+
     /// Record `title_id` as the game displayed for this session, its clock
     /// starting now. Returns that start, or `None` when no game is displayed
     /// (the clock is then cleared).
     async fn record_game_start(&self, auth: &Auth, title_id: Option<&str>) -> Option<i64> {
         let now_ms = chrono::Utc::now().timestamp_millis();
+        self.record_game_start_at(auth, title_id, now_ms).await;
+        title_id.is_some().then_some(now_ms)
+    }
+
+    /// Store `(title_id, start_ms)` as the game displayed for this session.
+    /// A `None` title clears the entry (no game displayed).
+    async fn record_game_start_at(&self, auth: &Auth, title_id: Option<&str>, start_ms: i64) {
         let _ = self
             .with_active_session(auth, |session| {
                 let SessionState::Active { current_game, .. } = session else {
                     return Err(SessionError::SessionNotFound);
                 };
-                *current_game = title_id.map(|tid| (tid.to_string(), now_ms));
+                *current_game = title_id.map(|tid| (tid.to_string(), start_ms));
                 Ok(())
             })
             .await;
-        title_id.is_some().then_some(now_ms)
     }
 
     async fn spawn_set_activity(
@@ -283,12 +300,38 @@ impl SessionManager {
         Ok(())
     }
 
-    pub async fn stop_activity(&self, auth: &Auth, cooldown_secs: u64) -> Result<(), SessionError> {
-        let fields = ["logout", "", ""];
-        let (client, _client_ip, _good_counter) = self
-            .authenticate_and_get_client(auth, &fields, cooldown_secs)
+    /// Stop Discord activity and remove the session.
+    /// If sleep, keep the current game so the activity clock can resume on reconnection.
+    pub async fn stop_activity(
+        &self,
+        auth: &Auth,
+        cooldown_secs: u64,
+        sleep: LogoutSleep,
+        retention_secs: u64,
+    ) -> Result<(), SessionError> {
+        let (client, current_game) = self
+            .authenticate_and_get_client(auth, sleep.auth_fields(), cooldown_secs)
             .await?;
         stop_discord_client(client).await;
+        if sleep.keep_game() {
+            match current_game {
+                Some((title_id, start_ms)) => {
+                    let played_ms = (chrono::Utc::now().timestamp_millis() - start_ms).max(0);
+                    log::info!(
+                        "session {}: sleep snapshot stored titleid={title_id} played_ms={played_ms}",
+                        auth.uuid
+                    );
+                    self.save_sleeping_game(&auth.uuid, title_id, played_ms, retention_secs)
+                        .await;
+                }
+                None => {
+                    log::debug!(
+                        "session {}: sleep logout without current game, nothing stored",
+                        auth.uuid
+                    );
+                }
+            }
+        }
         self.remove_session(&auth.uuid).await;
         log::info!("session {}: activity stopped by client (logout)", auth.uuid);
         Ok(())

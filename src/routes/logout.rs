@@ -22,12 +22,17 @@ use serde::Deserialize;
 use crate::auth::Auth;
 use crate::response::success_response;
 use crate::session::session_error_into_response;
+use crate::validation;
 use crate::AppState;
 
 #[derive(Deserialize, Debug, Default)]
 pub struct LogoutForm {
     pub uuid: String,
     pub auth_hex: String,
+    /// Optional "console went to sleep" flag: keep the current game (title id
+    /// and play-time start) in memory so a reconnection on the same game can
+    /// resume the activity clock. Absent/empty means a regular logout.
+    pub sleep: Option<String>,
 }
 
 /// POST /logout — Stop Discord activity and remove session.
@@ -36,11 +41,12 @@ pub async fn handler(
     Form(form): Form<LogoutForm>,
 ) -> Result<axum::response::Response, axum::response::Response> {
     let auth = Auth::new(&form.uuid, &form.auth_hex)?;
+    let sleep = validation::validate_sleep_flag(form.sleep.as_deref())?;
 
-    log::info!("evt=logout uuid={}", auth.uuid);
+    log::info!("evt=logout uuid={} sleep={sleep}", auth.uuid);
     state
         .session_manager
-        .stop_activity(&auth, 0)
+        .stop_activity(&auth, 0, sleep, state.config.sleep_retention_secs)
         .await
         .map_err(|e| session_error_into_response(e, state.config.debug_mode, Some(&auth.uuid)))?;
 
